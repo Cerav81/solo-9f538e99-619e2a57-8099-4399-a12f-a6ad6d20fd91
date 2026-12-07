@@ -13,7 +13,7 @@
       <span class="brand-logo">R7</span>
       <div>
         <h1>Redis 7 AOF 后台重写 · 恢复点备份台</h1>
-        <p>带序号样例记录 · 后台重写 · 截点封存 · 独立 Redis 读回校验 · 原子替换恢复点</p>
+        <p>带序号样例记录 · 数据卷接管分账 · 后台重写 · 截点封存 · 按卷回执独立校验 · 原子替换恢复点</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -25,6 +25,25 @@
 </header>
 
 <main class="container">
+
+  <!-- 数据卷代次 / 丢盘换空卷接管 -->
+  <section id="volumeBanner" class="volume-banner volume-loading" aria-live="polite">
+    <div class="volume-banner-main">
+      <div class="volume-badge" id="volumeBadge">卷</div>
+      <div class="volume-banner-text">
+        <h2 id="volumeTitle">数据卷账套状态加载中…</h2>
+        <div id="volumeDetail" class="volume-detail muted">正在读取线上 Redis 数据卷标记与分账台账…</div>
+      </div>
+    </div>
+    <div class="volume-banner-actions">
+      <span id="volumeStateTag" class="tag tag-idle">—</span>
+      <label id="takeoverConfirmLabel" class="takeover-confirm hidden">
+        <input type="checkbox" id="takeoverConfirmNonempty">
+        <span>确认该卷是丢盘后换上的替换卷（卷内旧数据应视为作废）</span>
+      </label>
+      <button id="takeoverBtn" class="btn btn-danger" type="button" hidden>接管空卷 · 从 1 重新发号</button>
+    </div>
+  </section>
 
   <!-- 总览状态卡 -->
   <section class="stat-grid">
@@ -68,10 +87,10 @@
         <div class="table-wrap">
           <table class="data-table" id="receiptsTable">
             <thead>
-              <tr><th style="width:64px">序号</th><th>内容</th><th style="width:170px">写入时间</th><th style="width:110px">等候</th></tr>
+              <tr><th style="width:64px">序号</th><th style="width:128px">所属卷账套</th><th>内容</th><th style="width:170px">写入时间</th><th style="width:110px">等候</th></tr>
             </thead>
             <tbody id="receiptsBody">
-              <tr><td colspan="4" class="muted center">暂无记录</td></tr>
+              <tr><td colspan="5" class="muted center">暂无记录</td></tr>
             </tbody>
           </table>
         </div>
@@ -161,12 +180,12 @@
       <table class="data-table" id="backupsTable">
         <thead>
           <tr>
-            <th>恢复点 ID</th><th style="width:90px">截点 N</th><th style="width:180px">封存时间</th>
+            <th>恢复点 ID</th><th style="width:140px">所属卷</th><th style="width:90px">截点 N</th><th style="width:180px">封存时间</th>
             <th>AOF 文件</th><th style="width:90px">重试</th><th style="width:150px">操作</th>
           </tr>
         </thead>
         <tbody id="backupsBody">
-          <tr><td colspan="6" class="muted center">加载中…</td></tr>
+          <tr><td colspan="7" class="muted center">加载中…</td></tr>
         </tbody>
       </table>
     </div>

@@ -41,6 +41,169 @@ function waitClass(ms) {
   return "wait-bad";
 }
 
+/* ---------------- 数据卷账套 ---------------- */
+
+const LEGACY_VOLUME_ID = "legacy";
+
+function volumeShort(vid) {
+  if (!vid) return "—";
+  if (vid === LEGACY_VOLUME_ID) return "原卷";
+  // vol-20261207-033206-41481e -> 新卷 41481e
+  const parts = String(vid).split("-");
+  return parts.length >= 3 ? `新卷 ${parts[parts.length - 1]}` : String(vid).slice(-10);
+}
+
+function volumeTagHtml(vid) {
+  const id = vid || LEGACY_VOLUME_ID;
+  const cls = id === LEGACY_VOLUME_ID ? "vol-tag vol-legacy" : "vol-tag vol-new";
+  return `<span class="${cls}" title="账套 volume_id=${esc(id)}">${esc(volumeShort(id))}</span>`;
+}
+
+let volumeState = null;
+let volumeWritable = false;
+let sealBusy = false;  // 有封存任务在跑（含轮询跟踪）时封存按钮保持禁用
+
+function syncGateButtons() {
+  // 未接管空卷时锁定写入/封存/演练入口；忙态按钮由 setBusy / sealBusy 管理
+  const appendBtn = $("#appendBtn");
+  const sealBtn = $("#sealBtn");
+  const drillBtn = $("#drillBtn");
+  if (appendBtn && !appendBtn.dataset.busy) appendBtn.disabled = !volumeWritable;
+  if (sealBtn) sealBtn.disabled = !volumeWritable || sealBusy;
+  if (drillBtn && !drillBtn.dataset.busy) drillBtn.disabled = !volumeWritable;
+}
+
+function renderVolume(v) {
+  volumeState = v || null;
+  const banner = $("#volumeBanner");
+  const title = $("#volumeTitle");
+  const detail = $("#volumeDetail");
+  const tag = $("#volumeStateTag");
+  const btn = $("#takeoverBtn");
+  const confirmLabel = $("#takeoverConfirmLabel");
+  if (!v) {
+    banner.className = "volume-banner volume-loading";
+    title.textContent = "数据卷账套状态未知";
+    detail.textContent = "未能获取卷状态，请确认后端在线。";
+    tag.className = "tag tag-idle";
+    tag.textContent = "未知";
+    btn.hidden = true;
+    confirmLabel.classList.add("hidden");
+    volumeWritable = false;
+    syncGateButtons();
+    return;
+  }
+
+  const state = v.state || "unknown";
+  const vid = v.live_volume_id || v.active_volume_id || "";
+  const marker = v.marker || {};
+  const oldVid = v.active_volume_id || "";
+
+  if (state === "active") {
+    volumeWritable = true;
+    banner.className = "volume-banner volume-ok";
+    tag.className = "tag tag-ok";
+    tag.textContent = vid === LEGACY_VOLUME_ID ? "原卷账套正常" : "接管新卷正常";
+    title.textContent = vid === LEGACY_VOLUME_ID
+      ? "当前数据卷：原始账套（升级前旧备份所属卷）"
+      : `当前数据卷：接管账套 ${volumeShort(vid)}`;
+    const bootNote = v.bootstrapped
+      ? "已自动把在线原卷登记为原始账套，并写入卷标记；升级前无卷标记的旧备份仍按该卷回执校验。"
+      : v.marker_restored
+        ? "卷标记文件曾缺失，已按 Redis 卷身份键自动修复。"
+        : "卷标记与 Redis 身份一致；普通重启继续本账，序号连续。";
+    detail.innerHTML =
+      `<div class="vol-detail-line"><span class="k">卷 ID</span><span class="mono">${esc(vid)}</span>` +
+      (marker.created_at ? `<span class="muted">标记时间 ${fmtTime(marker.created_at)}</span>` : "") +
+      (v.live_sample_seq != null ? `<span class="chip">Redis 当前序号 ${v.live_sample_seq}</span>` : "") +
+      `<span class="chip">台账账套 ${(v.volumes || []).length} 个</span></div>` +
+      `<div class="muted" style="margin-top:4px">${esc(bootNote)}</div>`;
+    btn.hidden = true;
+    confirmLabel.classList.add("hidden");
+  } else if (state === "awaiting_takeover" || state === "unclaimed_nonempty") {
+    volumeWritable = false;
+    const nonEmpty = state === "unclaimed_nonempty";
+    banner.className = `volume-banner volume-warn${nonEmpty ? " volume-danger" : ""}`;
+    tag.className = "tag tag-danger";
+    tag.textContent = nonEmpty ? "未标记且含数据" : "空卷待接管";
+    title.textContent = nonEmpty
+      ? "线上卷没有接管标记且检测到数据：请确认卷身份后接管"
+      : "检测到线上 Redis 已换为空卷：接管前禁止追加与封存";
+    detail.innerHTML =
+      `<div class="vol-detail-line"><span class="k">控制台原账套</span><span class="mono">${esc(oldVid || "（无）")}</span>` +
+      `<span class="chip">当前卷标记：无</span>` +
+      `<span class="chip">Redis 序号：${v.live_sample_seq ?? "—"}</span></div>` +
+      `<div class="muted" style="margin-top:4px">` +
+      (nonEmpty
+        ? "该卷目录存在 AOF/数据。若确为丢盘后换上的替换卷，请勾选下方确认后接管；否则请勿接管，以免串号。"
+        : "旧卷的回执台账与恢复点原样保留；接管后新开一套账，序号从 1 重新发号，新旧卷同序号回执各自留存。") +
+      `</div>`;
+    btn.hidden = false;
+    btn.textContent = nonEmpty ? "确认接管该卷 · 从 1 重新发号" : "接管空卷 · 从 1 重新发号";
+    confirmLabel.classList.toggle("hidden", !nonEmpty);
+  } else {
+    volumeWritable = false;
+    banner.className = "volume-banner volume-loading";
+    tag.className = "tag tag-warn";
+    tag.textContent = "卷状态未知";
+    title.textContent = "无法确认当前数据卷身份";
+    detail.textContent = v.error || "Redis 或卷目录暂不可读；追加与封存已保守锁定。";
+    btn.hidden = true;
+    confirmLabel.classList.add("hidden");
+  }
+  syncGateButtons();
+}
+
+async function submitTakeover() {
+  const v = volumeState || {};
+  const nonEmpty = v.state === "unclaimed_nonempty";
+  const oldVid = v.active_volume_id || "（无）";
+  const confirmed = window.confirm(
+    `确认接管当前${nonEmpty ? "（疑似含数据的）" : "空"}卷？\n\n` +
+    `• 新账套将从序号 1 重新发号；\n` +
+    `• 原账套 ${oldVid} 的回执与全部恢复点原样保留，新旧卷同一序号的记录各自保留回执；\n` +
+    `• 同一空卷被并发提交、或接管途中 Web 重启后再试，都只会建立一套新账。\n` +
+    (nonEmpty ? `\n该卷检测到 AOF/数据，请确认它就是丢盘后换上的替换空卷。\n` : "")
+  );
+  if (!confirmed) return;
+  const body = nonEmpty && $("#takeoverConfirmNonempty").checked
+    ? { confirm_nonempty: true }
+    : {};
+  const btn = $("#takeoverBtn");
+  setBusy(btn, true, "接管中…");
+  try {
+    const data = await api("/api/volumes/takeover", { method: "POST", body });
+    const t = data.takeover || {};
+    toast(
+      t.already
+        ? `该空卷已由账套 ${t.volume_id} 接管，并发/重试已收敛为同一套账`
+        : `空卷接管完成：新账套 ${t.volume_id}，序号从 1 重新发号`,
+      "ok", 6500
+    );
+    const cb = $("#takeoverConfirmNonempty");
+    if (cb) cb.checked = false;
+    await Promise.all([refreshStatus(), refreshReceipts(), refreshBackups()]);
+  } catch (err) {
+    if (err.data && err.data.code === "TAKEOVER_INTERRUPTED") {
+      toast("接管中途中断：持久化意向已保留，请再次点击“接管空卷”重试，将复用同一账套", "warn", 9000);
+    } else if (err.data && err.data.code === "VOLUME_NONEMPTY_CONFIRM_REQUIRED") {
+      toast("该卷非空：请勾选“确认该卷为替换卷”后再次接管", "error", 7000);
+      $("#takeoverConfirmLabel").classList.remove("hidden");
+    } else {
+      toast(`接管失败：${err.message}`, "error", 7000);
+    }
+    await refreshStatus();
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+$("#takeoverBtn").addEventListener("click", submitTakeover);
+
+function gateErrorMessage(err) {
+  return err && err.data && typeof err.data.code === "string" && err.data.code.startsWith("VOLUME");
+}
+
 function toast(message, level = "info", timeout = 4200) {
   const host = $("#toastHost");
   const el = document.createElement("div");
@@ -86,9 +249,11 @@ function setBusy(btn, busy, busyText) {
   if (busy) {
     // 轮询会重复进入忙态，只在首次记录原始文案，避免被忙态文案覆盖
     if (!btn.dataset.origin) btn.dataset.origin = btn.textContent;
+    btn.dataset.busy = "1";
     btn.disabled = true;
     if (busyText) btn.textContent = busyText;
   } else {
+    delete btn.dataset.busy;
     btn.disabled = false;
     if (btn.dataset.origin) {
       btn.textContent = btn.dataset.origin;
@@ -157,6 +322,7 @@ function renderCurrentBackup(cur) {
   }
   box.innerHTML = `
     <div class="stat-line"><span class="k">恢复点</span><span class="mono" style="font-weight:700;color:var(--brand-dark)">${esc(cur.backup_id)}</span></div>
+    <div class="stat-line"><span class="k">所属卷</span>${volumeTagHtml(cur.volume_id || LEGACY_VOLUME_ID)}</div>
     <div class="stat-line"><span class="k">截点 N</span><span class="stat-big">${cur.cutoff_seq ?? 0}</span><small>条记录</small></div>
     <div class="stat-line"><span class="k">封存时间</span><span class="time-cell">${fmtTime(cur.created_at)}</span></div>
     <div class="stat-line"><span class="k">文件</span>${(cur.files || []).map((f) => `<span class="chip">${esc(f)}</span>`).join("")}</div>
@@ -224,12 +390,19 @@ async function refreshStatus() {
   await refreshHealth();
   currentSampleSeq = data.sample_seq;
   currentSampleCount = data.sample_record_count;
+  renderVolume(data.volume);
   renderRedisStatus(data.redis);
   renderCurrentBackup(data.current_backup);
   renderSealMini(data.active_seal);
   renderFaults(data.faults);
   renderRecoveryStatus(data.recovery);
-  $("#writeModeTag").textContent = data.active_seal ? "封存中：写入正常受理" : "封存期间仍可写入";
+  if (!volumeWritable) {
+    $("#writeModeTag").textContent = "空卷待接管：追加/封存已锁定";
+    $("#writeModeTag").className = "tag tag-danger";
+  } else {
+    $("#writeModeTag").textContent = data.active_seal ? "封存中：写入正常受理" : "封存期间仍可写入";
+    $("#writeModeTag").className = "tag tag-blue";
+  }
   if (data.active_seal) {
     if (!sealPollTimer) startSealPolling(data.active_seal.seal_id);
     renderSealLog(data.active_seal);
@@ -239,8 +412,9 @@ async function refreshStatus() {
 function renderFaults(f) {
   if (!f) return;
   const tag = $("#faultStateTag");
-  tag.textContent = `注入待触发失败：${f.capture_fail_remaining}`;
-  tag.className = `tag ${f.capture_fail_remaining > 0 ? "tag-danger" : "tag-idle"}`;
+  const takeoverLeft = f.takeover_interrupt_remaining || 0;
+  tag.textContent = `捕获注入待触发：${f.capture_fail_remaining}${takeoverLeft ? ` · 接管中断：${takeoverLeft}` : ""}`;
+  tag.className = `tag ${(f.capture_fail_remaining > 0 || takeoverLeft > 0) ? "tag-danger" : "tag-idle"}`;
 }
 
 /* ---------------- 回执 / 记录 ---------------- */
@@ -250,12 +424,13 @@ async function refreshReceipts() {
     const data = await api("/api/receipts?limit=30");
     const body = $("#receiptsBody");
     if (!data.receipts.length) {
-      body.innerHTML = `<tr><td colspan="4" class="muted center">暂无记录</td></tr>`;
+      body.innerHTML = `<tr><td colspan="5" class="muted center">暂无记录</td></tr>`;
       return;
     }
     body.innerHTML = data.receipts.map((r) => `
       <tr>
         <td><span class="seq-badge">${r.seq}</span></td>
+        <td>${volumeTagHtml(r.volume_id)}</td>
         <td><div class="msg-cell" title="${esc(r.message)}">${esc(r.message)}</div></td>
         <td class="time-cell">${fmtTime(r.created_at)}</td>
         <td><span class="${waitClass(r.wait_ms)}">${fmtMs(r.wait_ms)}</span></td>
@@ -268,12 +443,13 @@ function renderLastReceipt(receipt, clientMs) {
   box.classList.remove("muted");
   box.innerHTML = `
     <div><span class="r-seq">回执 #${receipt.seq}</span>
+      ${volumeTagHtml(receipt.volume_id || LEGACY_VOLUME_ID)}
       <span class="tag tag-ok" style="margin-left:8px">已确认写入</span>
       <span class="tag tag-blue" style="margin-left:6px">服务端等候 ${fmtMs(receipt.wait_ms)}</span>
       ${clientMs != null ? `<span class="tag tag-teal" style="margin-left:6px">页面往返 ${fmtMs(clientMs)}</span>` : ""}
     </div>
     <div style="margin-top:6px"><b>内容：</b>${esc(receipt.message)}</div>
-    <div class="muted" style="margin-top:4px;font-size:12px">${fmtTime(receipt.created_at)} · sha256: ${esc((receipt.payload_sha256 || "").slice(0, 16))}…</div>`;
+    <div class="muted" style="margin-top:4px;font-size:12px">${fmtTime(receipt.created_at)} · 账套 ${esc(receipt.volume_id || LEGACY_VOLUME_ID)} · sha256: ${esc((receipt.payload_sha256 || "").slice(0, 16))}…</div>`;
 }
 
 $("#appendForm").addEventListener("submit", async (ev) => {
@@ -292,8 +468,10 @@ $("#appendForm").addEventListener("submit", async (ev) => {
     await Promise.all([refreshReceipts(), refreshStatus()]);
   } catch (err) {
     toast(`写入失败：${err.message}`, "error", 6000);
+    if (gateErrorMessage(err)) await refreshStatus();
   } finally {
     setBusy(btn, false);
+    syncGateButtons();
   }
 });
 
@@ -352,6 +530,8 @@ function renderSealLog(job) {
 
 function startSealPolling(sealId) {
   stopSealPolling();
+  sealBusy = true;
+  syncGateButtons();
   sealPollTimer = setInterval(() => pollSealOnce(sealId), 900);
   pollSealOnce(sealId);
 }
@@ -373,12 +553,14 @@ async function pollSealOnce(sealId) {
   renderSealLog(job);
   if (job.status === "succeeded") {
     stopSealPolling();
-    $("#sealBtn").disabled = false;
+    sealBusy = false;
+    syncGateButtons();
     toast(`恢复点 ${job.seal_id} 校验通过，已替换 current（截点 ${job.cutoff}）`, "ok", 6000);
     await Promise.all([refreshBackups(), refreshStatus()]);
   } else if (job.status === "failed") {
     stopSealPolling();
-    $("#sealBtn").disabled = false;
+    sealBusy = false;
+    syncGateButtons();
     toast(`封存失败且保留原恢复点：${job.error || "未知错误"}`, "error", 8000);
     await Promise.all([refreshBackups(), refreshStatus()]);
   }
@@ -386,6 +568,7 @@ async function pollSealOnce(sealId) {
 
 async function startSeal() {
   const btn = $("#sealBtn");
+  sealBusy = true;
   btn.disabled = true;
   try {
     const data = await api("/api/seals", { method: "POST" });
@@ -394,13 +577,17 @@ async function startSeal() {
     startSealPolling(data.seal_id);
     toast("封存任务已启动，封存期间写入不受影响", "info");
   } catch (err) {
+    sealBusy = false;
     btn.disabled = false;
     if (err.status === 409 && err.data && err.data.seal_id) {
       toast("已有封存任务在运行，正在跟踪其进度", "warn");
       startSealPolling(err.data.seal_id);
     } else {
       toast(`启动封存失败：${err.message}`, "error");
+      if (gateErrorMessage(err)) refreshStatus();
     }
+  } finally {
+    syncGateButtons();
   }
 }
 
@@ -426,9 +613,11 @@ $("#drillBtn").addEventListener("click", async () => {
       toast("已有封存任务在运行，改为跟踪当前任务", "warn");
     } else {
       toast(`演练启动失败：${err.message}`, "error");
+      if (gateErrorMessage(err)) await refreshStatus();
     }
   } finally {
     setBusy(btn, false);
+    syncGateButtons();
   }
 });
 
@@ -482,14 +671,14 @@ async function refreshBackups() {
   const body = $("#backupsBody");
   const select = $("#backupSelect");
   if (!data.backups.length) {
-    body.innerHTML = `<tr><td colspan="6" class="muted center">尚无恢复点</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="muted center">尚无恢复点</td></tr>`;
     select.innerHTML = `<option value="">（无可用恢复点）</option>`;
     return;
   }
   const current = data.current;
   select.innerHTML = data.backups.map((b) =>
     `<option value="${esc(b.backup_id)}" ${b.backup_id === current ? "selected" : ""}>
-      ${esc(b.backup_id)} · 截点 ${b.cutoff_seq ?? 0}${b.backup_id === current ? "（当前）" : ""}
+      ${esc(b.backup_id)} · ${volumeShort(b.volume_id || LEGACY_VOLUME_ID)} · 截点 ${b.cutoff_seq ?? 0}${b.backup_id === current ? "（当前）" : ""}
     </option>`).join("");
 
   body.innerHTML = data.backups.map((b) => `
@@ -497,6 +686,7 @@ async function refreshBackups() {
       <td><span class="mono" style="font-weight:700">${esc(b.backup_id)}</span>
         ${b.backup_id === current ? `<span class="tag tag-current" style="margin-left:6px">current</span>` : ""}
       </td>
+      <td>${volumeTagHtml(b.volume_id || LEGACY_VOLUME_ID)}</td>
       <td><span class="seq-badge">${b.cutoff_seq ?? 0}</span></td>
       <td class="time-cell">${fmtTime(b.created_at)}</td>
       <td>${(b.files || []).map((f) => `<span class="chip">${esc(f)}</span>`).join("")}</td>
@@ -529,9 +719,10 @@ async function verifyBackup(id, btn) {
     reportBox.classList.add(r.ok ? "ok" : "bad");
     reportBox.textContent =
       `恢复点 ${id} 独立校验结果：${r.ok ? "✓ 通过" : "✗ 未通过"}\n` +
+      `所属卷账套：${esc(data.volume_id || r.volume_id || LEGACY_VOLUME_ID)}（按取样时所属卷回执校验）\n` +
       `截点 N=${r.cutoff}，读回记录数=${r.record_count}，计数器=${r.counter}，Redis=${r.redis_version}，实例端口=${r.port}\n` +
       `序号范围：${r.seqs.length ? `${r.seqs[0]} .. ${r.seqs[r.seqs.length - 1]}` : "（空）"}\n` +
-      (r.problems.length ? `问题：\n - ${r.problems.join("\n - ")}` : "序号集合恰好为 1..N，载荷与回执台账一致。");
+      (r.problems.length ? `问题：\n - ${r.problems.join("\n - ")}` : "序号集合恰好为 1..N，载荷与该卷写入回执一致。");
     toast(r.ok ? `恢复点 ${id} 校验通过：恰好 ${r.record_count} 条` : `校验未通过：${r.problems[0]}`,
       r.ok ? "ok" : "error", 6000);
   } catch (err) {
@@ -556,6 +747,7 @@ function renderRecoveryStatus(r) {
   }
   box.className = "recovery-status running";
   box.innerHTML = `✓ 独立恢复 Redis 运行中：恢复点 <b class="mono">${esc(r.backup_id)}</b>
+    · 账套 ${esc(volumeShort(r.volume_id || LEGACY_VOLUME_ID))}
     · Redis ${esc(r.redis_version)} · 端口 ${r.port} · 截点 N=${r.cutoff_seq ?? "?"}
     · 读回 <b>${r.record_count}</b> 条记录 · 启动于 ${fmtTime(r.started_at)}
     <br><span class="muted" style="font-size:12px">宿主直连：redis-cli -h 127.0.0.1 -p 6390（或 docker compose exec redis redis-cli -h rab-web -p 6390）</span>`;

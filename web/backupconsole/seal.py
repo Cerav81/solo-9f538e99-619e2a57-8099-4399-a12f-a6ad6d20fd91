@@ -26,8 +26,9 @@ from typing import Optional
 
 from . import aof, config, redis_ops
 from .faults import faults
-from .ledger import Ledger, now_iso
+from .ledger import LEGACY_VOLUME_ID, Ledger, now_iso
 from .redis_instance import RedisInstance
+from .volumes import VolumeSwitchError
 
 
 class SealError(RuntimeError):
@@ -52,6 +53,8 @@ class SealJob:
     status: str = "queued"  # queued | running | succeeded | failed
     phase: str = "queued"
     cutoff: Optional[int] = None
+    volume_id: Optional[str] = None  # 受理时绑定的数据卷账套（取样/校验都归它）
+    volume_label: Optional[str] = None
     attempt: int = 0
     attempts_total: int = config.SEAL_MAX_ATTEMPTS
     events: list = field(default_factory=list)
@@ -91,15 +94,20 @@ class SealJob:
 class SealManager:
     """进程内封存任务表（单 worker gunicorn 下线程即可）。"""
 
-    def __init__(self, ledger: Ledger):
+    def __init__(self, ledger: Ledger, volume_manager=None):
         self.ledger = ledger
+        self.volume_manager = volume_manager
         self._jobs: dict[str, SealJob] = {}
         self._order = deque(maxlen=100)
         self._lock = threading.RLock()
         self._active_id: Optional[str] = None
 
-    def start_seal(self):
-        """返回 (seal_id, conflict_seal_id)；已有运行中任务时 conflict 非空。"""
+    def start_seal(self, volume_id: str = None, volume_label: str = None):
+        """返回 (seal_id, conflict_seal_id)；已有运行中任务时 conflict 非空。
+
+        ``volume_id`` 由路由在门禁通过后传入（受理时刻所属卷），任务全程绑定，
+        换卷发生在受理之后时只能归原卷或在执行期明确失败。
+        """
         with self._lock:
             if self._active_id:
                 active = self._jobs.get(self._active_id)
@@ -107,6 +115,8 @@ class SealManager:
                     return None, self._active_id
             seal_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
             job = SealJob(seal_id=seal_id, created_at=now_iso())
+            job.volume_id = volume_id or LEGACY_VOLUME_ID
+            job.volume_label = volume_label
             self._jobs[seal_id] = job
             self._order.append(seal_id)
             self._active_id = seal_id
@@ -119,7 +129,7 @@ class SealManager:
 
     def _run_job(self, job: SealJob) -> None:
         try:
-            execute_seal(job, self.ledger)
+            execute_seal(job, self.ledger, self.volume_manager)
         except Exception as exc:  # 安全网：正常流程内部已兜底
             job.status = "failed"
             job.phase = "failed"
@@ -235,8 +245,13 @@ def promote_current(seal_id: str) -> None:
 # 独立 Redis 成品校验（封存末段与页面“校验”按钮共用）
 # ---------------------------------------------------------------------------
 
-def verify_backup_artifact(artifact_dir, cutoff: int, ledger: Ledger, log_dir, tag: str) -> dict:
-    """用 artifact_dir 中的 MP-AOF 启动全新独立 Redis，校验恰好截点前缀 + 台账一致。"""
+def verify_backup_artifact(artifact_dir, cutoff: int, ledger: Ledger, log_dir, tag: str,
+                           volume_id: str = LEGACY_VOLUME_ID) -> dict:
+    """用 artifact_dir 中的 MP-AOF 启动全新独立 Redis，校验恰好截点前缀 + 台账一致。
+
+    回执比对严格使用 ``volume_id``（取样时所属卷）的账：新旧卷可能同序号异值，
+    绝不能跨卷取回执。旧备份 backup.json 无 volume_id 时由调用方传 ``legacy``。
+    """
     artifact_dir = Path(artifact_dir)
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -262,16 +277,21 @@ def verify_backup_artifact(artifact_dir, cutoff: int, ledger: Ledger, log_dir, t
                 f"缺失 {missing}；越界 {extra}）"
             )
 
-        payloads = ledger.payloads_up_to(cutoff)
+        payloads = ledger.payloads_up_to(cutoff, volume_id)
         missing_ledger = [s for s in expected if s not in payloads][:10]
         if missing_ledger:
-            problems.append(f"Flask 回执台账缺少序号 {missing_ledger}")
+            problems.append(
+                f"卷 {volume_id} 的回执台账缺少序号 {missing_ledger}"
+                f"（注意：不能用其他卷的同序号回执校验本恢复点）"
+            )
         mismatches = [
             s for s in expected
             if s in records and s in payloads and records[s] != payloads[s]
         ][:10]
         if mismatches:
-            problems.append(f"恢复载荷与写入回执不一致的序号: {mismatches}")
+            problems.append(
+                f"恢复载荷与卷 {volume_id} 的写入回执不一致的序号: {mismatches}"
+            )
 
         counter = redis_ops.latest_seq(inst.client)
         if counter != cutoff:
@@ -279,6 +299,7 @@ def verify_backup_artifact(artifact_dir, cutoff: int, ledger: Ledger, log_dir, t
 
         return {
             "ok": not problems,
+            "volume_id": volume_id,
             "cutoff": cutoff,
             "record_count": len(seqs),
             "seqs": seqs,
@@ -297,7 +318,9 @@ def verify_backup_artifact(artifact_dir, cutoff: int, ledger: Ledger, log_dir, t
 # 封存主流程
 # ---------------------------------------------------------------------------
 
-def execute_seal(job: SealJob, ledger: Ledger) -> None:
+def execute_seal(job: SealJob, ledger: Ledger, volume_manager=None) -> None:
+    volume_id = job.volume_id or LEGACY_VOLUME_ID
+    job.volume_id = volume_id
     bd = config.BACKUP_DIR / job.seal_id
     (bd / "logs").mkdir(parents=True, exist_ok=True)
     job.backup_dir = str(bd)
@@ -305,12 +328,25 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
     job.status = "running"
     job.phase = "sample"
     job.started_at = now_iso()
-    ledger.record_seal(job.seal_id, None, "running", job.created_at)
+    ledger.record_seal(
+        job.seal_id, None, "running", job.created_at, volume_id=volume_id
+    )
 
     work_root = config.BACKUP_DIR / "work" / job.seal_id
     capture_dir = bd / "capture"
     stage = None
     live = None
+
+    def _check_volume() -> None:
+        """封存各阶段前核对线上卷仍是受理时绑定的卷；换卷则立即明确失败。"""
+        if volume_manager is None:
+            return
+        try:
+            volume_manager.assert_same_volume(volume_id, live)
+        except VolumeSwitchError:
+            raise
+        except Exception as exc:  # 巡检本身异常不应静默放行
+            raise SealError(f"卷身份核对失败，封存终止：{type(exc).__name__}: {exc}") from exc
 
     try:
         live = redis_ops.make_client()
@@ -318,12 +354,23 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
             raise SealError("无法连接线上 Redis（REDIS_HOST/PORT 配置或服务状态异常）")
         redis_version = live.info().get("redis_version")
 
+        # 0) 卷身份核对：本任务受理时绑定的 volume_id 必须仍是当前在线物理卷。
+        _check_volume()
+        job.emit(
+            "volume",
+            f"卷身份核对通过：本恢复点归属账套 {volume_id}"
+            f"（{job.volume_label or '未命名'}）；取样截点与回执校验都只使用该卷的账",
+            level="ok",
+            volume_id=volume_id,
+        )
+
         # 1) 取样：最新已确认序号
         cutoff = redis_ops.latest_seq(live)
         job.cutoff = cutoff
         job.emit(
             "sample",
-            f"取样完成：以最新已确认序号 N={cutoff} 为截点；N 之后的写入不进入本恢复点",
+            f"取样完成（卷 {volume_id}）：以最新已确认序号 N={cutoff} 为截点；"
+            f"N 之后的写入不进入本恢复点",
         )
         if cutoff == 0:
             job.emit("sample", "当前没有样例记录，将封存一个空的 AOF 恢复点", level="warn")
@@ -336,10 +383,13 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
             job.attempt = attempt
             job.phase = "capture"
             try:
+                # 每次捕获前再次核对卷身份：封存途中丢盘换卷必须明确失败，
+                # 绝不能把新空卷的 AOF 当成原卷捕获。
+                _check_volume()
                 job.emit(
                     "capture",
                     f"第 {attempt}/{config.SEAL_MAX_ATTEMPTS} 次复制线上 AOF 清单与数据文件 "
-                    f"（{config.LIVE_AOF_DIR}）",
+                    f"（{config.LIVE_AOF_DIR}，卷 {volume_id}）",
                 )
                 if config.CAPTURE_DELAY_MS > 0:
                     time.sleep(config.CAPTURE_DELAY_MS / 1000.0)
@@ -381,6 +431,13 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
                     )
                 break  # 本次捕获可用，复用该隔离实例进入对齐阶段
 
+            except VolumeSwitchError as exc:
+                # 封存途中换卷是确定性身份事件，重试不会恢复原卷：立即明确失败，
+                # 不捕获新卷数据、不触碰 current。
+                if stage is not None:
+                    stage.stop()
+                    stage = None
+                raise SealError(str(exc)) from exc
             except Exception as exc:  # 碰撞/损坏/启动失败均重试
                 last_error = exc
                 if stage is not None:
@@ -449,15 +506,19 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
             total_bytes=sum(f["size"] for f in art_meta["files"]),
         )
 
-        # 5) 成品二次独立校验：恰好读回截至截点的记录
+        # 5) 成品二次独立校验：恰好读回截至截点的记录，且与“取样所属卷”回执一致
         job.phase = "verify"
-        report = verify_backup_artifact(artifact_dir, cutoff, ledger, bd / "logs", job.seal_id)
+        report = verify_backup_artifact(
+            artifact_dir, cutoff, ledger, bd / "logs", job.seal_id,
+            volume_id=volume_id,
+        )
         if not report["ok"]:
             raise SealError("恢复点成品独立校验失败：" + "；".join(report["problems"]))
         job.emit(
             "verify",
             f"全新独立 Redis（端口 {report['port']}）读回恰好 {cutoff} 条记录 "
-            f"（序号 1..{cutoff}），与写入回执台账逐字节一致；Redis {report['redis_version']}",
+            f"（序号 1..{cutoff}），与卷 {volume_id} 的写入回执台账逐字节一致；"
+            f"Redis {report['redis_version']}",
             level="ok",
         )
 
@@ -468,6 +529,8 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
             "backup_id": job.seal_id,
             "kind": "redis7-multipart-aof-recovery-point",
             "status": "verified",
+            "volume_id": volume_id,
+            "volume_label": job.volume_label,
             "cutoff_seq": cutoff,
             "created_at": job.created_at,
             "finished_at": finished_at,
@@ -487,6 +550,7 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
             },
             "verification": {
                 "ok": True,
+                "volume_id": volume_id,
                 "record_count": report["record_count"],
                 "exact_prefix": True,
                 "payload_match": True,
@@ -497,10 +561,14 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
         }
         write_json_atomic(bd / "backup.json", meta)
         promote_current(job.seal_id)
-        ledger.record_seal(job.seal_id, cutoff, "verified", job.created_at, finished_at)
+        ledger.record_seal(
+            job.seal_id, cutoff, "verified", job.created_at, finished_at,
+            volume_id=volume_id,
+        )
 
         job.result = {
             "backup_id": job.seal_id,
+            "volume_id": volume_id,
             "cutoff": cutoff,
             "attempts": job.attempt,
             "retry_count": max(0, job.attempt - 1),
@@ -532,6 +600,7 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
                     "backup_id": job.seal_id,
                     "kind": "redis7-multipart-aof-recovery-point",
                     "status": "failed",
+                    "volume_id": volume_id,
                     "cutoff_seq": job.cutoff,
                     "created_at": job.created_at,
                     "finished_at": failed_finished,
@@ -542,7 +611,10 @@ def execute_seal(job: SealJob, ledger: Ledger) -> None:
         except OSError:
             pass
         try:
-            ledger.record_seal(job.seal_id, job.cutoff, "failed", job.created_at, failed_finished)
+            ledger.record_seal(
+                job.seal_id, job.cutoff, "failed", job.created_at, failed_finished,
+                volume_id=volume_id,
+            )
         except Exception:
             pass
         job.status = "failed"

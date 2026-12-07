@@ -15,6 +15,9 @@ class FaultController:
         self._lock = threading.RLock()
         self.capture_fail_remaining = 0
         self.capture_fail_total = 0
+        # 接管中断演练：接下来 N 次接管在“接管意向已落库、卷标记未写”处中断
+        self.takeover_interrupt_remaining = 0
+        self.takeover_interrupt_total = 0
 
     def set_capture_fail_times(self, n: int) -> dict:
         n = max(0, int(n))
@@ -31,9 +34,25 @@ class FaultController:
                 return True
             return False
 
+    def set_takeover_interrupt_times(self, n: int) -> dict:
+        n = max(0, int(n))
+        with self._lock:
+            self.takeover_interrupt_remaining = n
+            self.takeover_interrupt_total += n
+            return self.state()
+
+    def maybe_takeover_interrupt(self) -> bool:
+        """接管落库意向后、写卷标记前调用；True 表示模拟 Web 中途中断。"""
+        with self._lock:
+            if self.takeover_interrupt_remaining > 0:
+                self.takeover_interrupt_remaining -= 1
+                return True
+            return False
+
     def reset(self) -> dict:
         with self._lock:
             self.capture_fail_remaining = 0
+            self.takeover_interrupt_remaining = 0
             return self.state()
 
     def state(self) -> dict:
@@ -42,6 +61,8 @@ class FaultController:
                 "enabled": config.ENABLE_FAULT_INJECT,
                 "capture_fail_remaining": self.capture_fail_remaining,
                 "capture_fail_total": self.capture_fail_total,
+                "takeover_interrupt_remaining": self.takeover_interrupt_remaining,
+                "takeover_interrupt_total": self.takeover_interrupt_total,
             }
 
 

@@ -8,6 +8,7 @@ from werkzeug.exceptions import HTTPException
 from . import config
 from .recovery import recovery_manager
 from .routes import bp
+from .volumes import VolumeGuardError
 
 
 def create_app() -> Flask:
@@ -24,6 +25,20 @@ def create_app() -> Flask:
         app.config["JSON_AS_ASCII"] = False
 
     app.register_blueprint(bp)
+
+    @app.errorhandler(VolumeGuardError)
+    def handle_volume_guard(exc):
+        # 卷门禁/接管中断：带稳定 code 与当前卷状态，前端据此弹出接管卡片。
+        return (
+            jsonify(
+                {
+                    "error": str(exc),
+                    "code": exc.code,
+                    "volume": getattr(exc, "state", None),
+                }
+            ),
+            exc.http_status,
+        )
 
     @app.errorhandler(Exception)
     def handle_unexpected(exc):  # pragma: no cover - 兜底

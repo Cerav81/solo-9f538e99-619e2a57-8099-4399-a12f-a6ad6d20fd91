@@ -26,8 +26,25 @@ REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD") or None
 REDIS_SOCKET_TIMEOUT = _int("REDIS_SOCKET_TIMEOUT", 10)
 
 # 线上 Redis 的多部分 AOF 目录（内含 appendonly.aof.manifest）。
-# Compose 中把 redis 服务的数据卷只读挂载到 /live-data。
+# Compose 中把 redis 服务的数据卷只读/读写挂载到 /live-data。
 LIVE_AOF_DIR = Path(os.environ.get("LIVE_AOF_DIR", "/data/appendonlydir"))
+
+# 线上 Redis 的数据卷根目录（redis.conf 的 dir，即命名卷挂载点）。
+# 卷接管标记文件 backupconsole-volume.json 就写在这里：它与 AOF 同处一个物理卷，
+# 普通 Redis/Web 重启后仍在；丢盘换空卷后随旧卷一起消失，是“卷代次”的物理锚点。
+# 默认取 AOF 目录的父目录（容器内即 /data）。
+LIVE_VOLUME_DIR = Path(
+    os.environ.get("LIVE_VOLUME_DIR", str(LIVE_AOF_DIR.parent))
+)
+VOLUME_MARKER_NAME = os.environ.get("VOLUME_MARKER_NAME", "backupconsole-volume.json")
+
+# 自测/演练钩子：接管意向落库后、卷标记写入前让 Web 进程立即退出（模拟接管途中
+# Web 重启）。仅专用端到端脚本启用；生产/Compose 默认 0。
+TAKEOVER_CRASH_AFTER_INTENT = os.environ.get("TAKEOVER_CRASH_AFTER_INTENT", "0") in (
+    "1",
+    "true",
+    "True",
+)
 
 # 用于启动“独立校验/恢复 Redis”的二进制（容器内与 redis 服务同为 redis:7 镜像）
 REDIS_SERVER_BIN = os.environ.get("REDIS_SERVER_BIN", "redis-server")

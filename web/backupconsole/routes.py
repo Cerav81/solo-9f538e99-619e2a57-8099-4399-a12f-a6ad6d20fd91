@@ -1,4 +1,4 @@
-"""HTTP 路由：页面、样例写入、重写、封存任务、恢复点、独立恢复、故障演练。"""
+"""HTTP 路由：页面、样例写入、重写、卷接管、封存任务、恢复点、独立恢复、故障演练。"""
 import json
 import time
 
@@ -6,7 +6,7 @@ from flask import Blueprint, jsonify, render_template, request
 
 from . import config, redis_ops
 from .faults import faults
-from .ledger import now_iso
+from .ledger import LEGACY_VOLUME_ID, now_iso
 from .recovery import recovery_manager
 from .seal import (
     current_backup_id,
@@ -15,7 +15,7 @@ from .seal import (
     valid_backup_id,
     verify_backup_artifact,
 )
-from .services import ledger, seal_manager
+from .services import ledger, seal_manager, volume_manager
 
 bp = Blueprint("console", __name__)
 
@@ -43,6 +43,7 @@ def health():
 @bp.get("/api/status")
 def status():
     client = redis_ops.make_client()
+    volume_state = None
     try:
         reachable = redis_ops.ping(client)
         redis_status = redis_ops.server_status(client) if reachable else {"reachable": False}
@@ -50,6 +51,10 @@ def status():
         record_count = (
             len(redis_ops.read_sample_records(client)) if reachable else None
         )
+        try:
+            volume_state = volume_manager.inspect(client)
+        except Exception as exc:  # 卷巡检异常不应拖垮总览
+            volume_state = {"state": "unknown", "error": f"{type(exc).__name__}: {exc}"}
     finally:
         client.close()
 
@@ -65,8 +70,12 @@ def status():
             "sample_seq": seq,
             "sample_record_count": record_count,
             "ledger_receipt_count": ledger.receipt_count(),
+            "volume": volume_state,
             "current_backup": {
                 "backup_id": current_id,
+                "volume_id": (current_meta or {}).get("volume_id") or LEGACY_VOLUME_ID
+                if current_id
+                else None,
                 "cutoff_seq": (current_meta or {}).get("cutoff_seq"),
                 "created_at": (current_meta or {}).get("created_at"),
                 "retry_count": (current_meta or {}).get("retry_count"),
@@ -79,6 +88,28 @@ def status():
             "faults": faults.state(),
         }
     )
+
+
+# ---------------------------------------------------------------- 数据卷接管
+
+@bp.get("/api/volumes")
+def list_volumes():
+    """卷账套注册表 + 当前物理卷实时状态（含接管意向，供中断重试核对）。"""
+    return jsonify({"volume": volume_manager.status()})
+
+
+@bp.post("/api/volumes/takeover")
+def takeover_volume():
+    """值班员接管丢盘后换上的空卷：幂等建立一套新账，序号从 1 重新发号。
+
+    并发提交 / Web 中途重启后重试都按卷指纹复用同一 volume_id。
+    中断类错误（含故障注入 TAKEOVER_INTERRUPTED）由全局错误处理返回非 2xx，
+    客户端重试即可收敛到同一账套。
+    """
+    body = request.get_json(silent=True) or {}
+    result = volume_manager.takeover(body)
+    created = not result["takeover"].get("already")
+    return jsonify(result), 201 if created else 200
 
 
 # ---------------------------------------------------------------- 样例记录
@@ -98,17 +129,24 @@ def create_record():
 
     client = redis_ops.make_client()
     try:
+        # 接管门禁：未接管的空卷一律拒绝追加（VolumeGuardError 由全局处理器映射）。
+        # 受理时刻绑定 volume_id；之后即使换卷，本回执也只归这个受理账套。
+        volume_state = volume_manager.guard_writable(client)
+        volume_id = volume_state["live_volume_id"]
+
         try:
             seq, final_payload, redis_ms = redis_ops.append_sample(
                 client, message, created_at, created_ts
             )
-        except Exception as exc:  # redis.RedisError 等
+        except Exception as exc:  # redis.RedisError 等：明确失败，不写台账
             return jsonify({"error": f"Redis 追加失败：{type(exc).__name__}: {exc}"}), 502
     finally:
         client.close()
 
     wait_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    digest = ledger.add_receipt(seq, message, final_payload, created_at, created_ts, wait_ms)
+    digest = ledger.add_receipt(
+        volume_id, seq, message, final_payload, created_at, created_ts, wait_ms
+    )
 
     payload_obj = json.loads(final_payload)
     return (
@@ -116,6 +154,7 @@ def create_record():
             {
                 "receipt": {
                     "seq": seq,
+                    "volume_id": volume_id,
                     "message": message,
                     "created_at": created_at,
                     "wait_ms": wait_ms,
@@ -132,7 +171,11 @@ def create_record():
 @bp.get("/api/receipts")
 def list_receipts():
     limit = min(int(request.args.get("limit", 50)), 200)
-    return jsonify({"receipts": ledger.receipts(limit=limit)})
+    volume_id = (request.args.get("volume_id") or "").strip() or None
+    return jsonify(
+        {"receipts": ledger.receipts(limit=limit, volume_id=volume_id),
+         "volume_id": volume_id}
+    )
 
 
 @bp.get("/api/records")
@@ -181,13 +224,16 @@ def drill_concurrent():
     """网页一键演练：先触发线上后台重写，立刻启动封存，制造“重写期间封存”。"""
     client = redis_ops.make_client()
     try:
+        # 卷门禁优先：未接管空卷时连演练封存也不受理（异常交全局处理器）。
+        volume_state = volume_manager.guard_writable(client)
+        volume_id = volume_state["live_volume_id"]
         if not redis_ops.ping(client):
             return jsonify({"error": "线上 Redis 不可达"}), 502
         rewrite_result = redis_ops.trigger_rewrite(client)
     finally:
         client.close()
 
-    seal_id, conflict = seal_manager.start_seal()
+    seal_id, conflict = seal_manager.start_seal(volume_id=volume_id)
     if seal_id is None:
         return (
             jsonify(
@@ -206,10 +252,16 @@ def drill_concurrent():
 
 @bp.post("/api/seals")
 def create_seal():
-    seal_id, conflict = seal_manager.start_seal()
+    # 受理时刻绑定当前卷账套；未接管空卷直接 409（code=VOLUME_NOT_TAKEN_OVER）。
+    volume_state = volume_manager.guard_writable()
+    volume_id = volume_state["live_volume_id"]
+    seal_id, conflict = seal_manager.start_seal(
+        volume_id=volume_id,
+        volume_label=(volume_state.get("marker") or {}).get("label"),
+    )
     if seal_id is None:
         return jsonify({"error": "已有封存任务在运行", "seal_id": conflict}), 409
-    return jsonify({"seal_id": seal_id, "time": now_iso()}), 202
+    return jsonify({"seal_id": seal_id, "volume_id": volume_id, "time": now_iso()}), 202
 
 
 @bp.get("/api/seals")
@@ -235,12 +287,20 @@ def get_seal(seal_id):
 def get_backups():
     points = list_recovery_points()
     current_id = current_backup_id()
+    volume_filter = (request.args.get("volume_id") or "").strip() or None
+    if volume_filter:
+        points = [
+            m for m in points
+            if (m.get("volume_id") or LEGACY_VOLUME_ID) == volume_filter
+        ]
     return jsonify(
         {
             "current": current_id,
             "backups": [
                 {
                     "backup_id": m["backup_id"],
+                    "volume_id": m.get("volume_id") or LEGACY_VOLUME_ID,
+                    "volume_label": m.get("volume_label"),
                     "cutoff_seq": m.get("cutoff_seq"),
                     "created_at": m.get("created_at"),
                     "finished_at": m.get("finished_at"),
@@ -276,14 +336,18 @@ def verify_backup(backup_id):
     if meta is None or meta.get("status") != "verified":
         return jsonify({"error": "恢复点不存在或未通过校验"}), 404
     artifact = config.BACKUP_DIR / backup_id / "aof"
+    # 关键：用该恢复点取样时所属卷的回执校验；升级前无 volume_id 的旧备份归 legacy。
+    volume_id = meta.get("volume_id") or LEGACY_VOLUME_ID
     report = verify_backup_artifact(
         artifact,
         meta.get("cutoff_seq", 0),
         ledger,
         config.BACKUP_DIR / backup_id / "logs",
         f"manual-{backup_id}",
+        volume_id=volume_id,
     )
-    return jsonify({"backup_id": backup_id, "report": report}), 200 if report["ok"] else 422
+    return jsonify({"backup_id": backup_id, "volume_id": volume_id, "report": report}), \
+        200 if report["ok"] else 422
 
 
 # ---------------------------------------------------------------- 独立恢复实例
@@ -332,6 +396,12 @@ def fault_control():
     body = request.get_json(silent=True) or {}
     if body.get("reset"):
         state = faults.reset()
+    elif "takeover_interrupt_times" in body:
+        try:
+            times = int(body.get("takeover_interrupt_times", 0))
+        except (TypeError, ValueError):
+            return jsonify({"error": "takeover_interrupt_times 必须是整数"}), 400
+        state = faults.set_takeover_interrupt_times(times)
     else:
         try:
             times = int(body.get("capture_fail_times", 0))

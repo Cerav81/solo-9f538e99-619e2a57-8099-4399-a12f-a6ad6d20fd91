@@ -77,16 +77,18 @@ class RecoveryManager:
         if not self.is_running():
             return {"running": False, "backup_id": self.backup_id}
         info = self.inst.client.info()
+        meta = load_backup_meta(self.backup_id) or {}
         return {
             "running": True,
             "backup_id": self.backup_id,
+            "volume_id": meta.get("volume_id") or "legacy",
             "port": self.inst.port,
             "bind": self.inst.bind,
             "started_at": self.started_at,
             "redis_version": info.get("redis_version"),
             "counter_seq": redis_ops.latest_seq(self.inst.client),
             "record_count": len(redis_ops.read_sample_records(self.inst.client)),
-            "cutoff_seq": (load_backup_meta(self.backup_id) or {}).get("cutoff_seq"),
+            "cutoff_seq": meta.get("cutoff_seq"),
         }
 
     def records(self) -> list:
